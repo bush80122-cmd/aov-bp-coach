@@ -95,7 +95,7 @@ export default function App() {
 
   const [phase, setPhase] = useState('init');
   const [isFirstPick, setIsFirstPick] = useState(true);
-  const [gameMode, setGameMode] = useState('ranked'); // 'ranked' (6 Ban) 或 'tournament' (8 Ban 分段)
+  const [gameMode, setGameMode] = useState('ranked'); // 'ranked' (10 Ban) 或 'tournament' (8 Ban 分段)
 
   const [selectedComp, setSelectedComp] = useState(null);
   const [adjustReason, setAdjustReason] = useState("");
@@ -305,7 +305,8 @@ export default function App() {
     }
   };
 
-  const maxBans = gameMode === 'tournament' ? (currentTurn >= 6 ? 8 : 4) : 6;
+  // 排位賽改為 10 Ban，冠軍賽維持 4 Ban -> 8 Ban 分段
+  const maxBans = gameMode === 'tournament' ? (currentTurn >= 6 ? 8 : 4) : 10;
   const isPhase2Ban = gameMode === 'tournament' && currentTurn >= 6;
   const enemyFilledRoles = enemyPicks.map(p => p.roles[0]);
 
@@ -345,7 +346,7 @@ export default function App() {
           <p className="text-xs text-slate-400 mb-8">已同步 {HERO_DB.length} 位英雄 / {TACTICS_DB.length} 套版本體系</p>
 
           <div className="bg-slate-800/80 p-5 rounded-2xl mb-6 border border-slate-700 shadow-lg">
-            <h2 className="text-lg font-bold text-blue-400 mb-4 border-b border-slate-600 pb-2">排位賽模式 (6 Ban)</h2>
+            <h2 className="text-lg font-bold text-blue-400 mb-4 border-b border-slate-600 pb-2">排位賽模式 (10 Ban)</h2>
             <div className="flex gap-4">
               <button onClick={() => { setGameMode('ranked'); setIsFirstPick(true); setPhase('initial_comp'); }} className="flex-1 bg-blue-600 hover:bg-blue-500 active:scale-95 p-4 rounded-xl font-bold transition-all">藍方首選</button>
               <button onClick={() => { setGameMode('ranked'); setIsFirstPick(false); setPhase('initial_comp'); }} className="flex-1 bg-red-600 hover:bg-red-500 active:scale-95 p-4 rounded-xl font-bold transition-all">紅方後選</button>
@@ -368,7 +369,7 @@ export default function App() {
         <div className="flex flex-col h-[calc(100vh-2rem)]">
           <div className="text-center mb-4 shrink-0">
             <div className="inline-block bg-slate-800 text-slate-300 text-xs px-3 py-1 rounded-full mb-2 border border-slate-600">
-              {gameMode === 'tournament' ? '🏆 冠軍賽模式' : '⚔️ 排位賽模式'}
+              {gameMode === 'tournament' ? '🏆 冠軍賽模式 (8 Ban 分段)' : '⚔️ 排位賽模式 (10 Ban)'}
             </div>
             <h2 className="font-bold text-xl text-yellow-400 tracking-wide">Step 1: 選擇初始戰術體系</h2>
           </div>
@@ -396,9 +397,17 @@ export default function App() {
         <div className="flex flex-col h-[calc(100vh-2rem)]">
           <div className="text-center mb-4 shrink-0">
             <h2 className="font-bold text-xl text-red-400 tracking-wide mb-1">
-              {gameMode === 'tournament' ? (currentTurn >= 6 ? "Step 3: 第二階段禁用 (Phase 2)" : "Step 2: 第一階段禁用 (Phase 1)") : "Step 2: 禁用英雄 (Ban)"}
+              {gameMode === 'tournament'
+                ? (currentTurn >= 6 ? "Step 3: 第二階段禁用 (Phase 2)" : "Step 2: 第一階段禁用 (Phase 1)")
+                : "Step 2: 禁用英雄 (10 Ban 盲禁)"}
             </h2>
-            <p className="text-xs text-slate-400">請點擊選擇雙方禁用的英雄 ({bannedHeroes.length} / {maxBans})</p>
+            <p className="text-xs text-slate-400">
+              {gameMode === 'tournament'
+                ? (currentTurn >= 6
+                  ? `順序：紅 → 藍 → 紅 → 藍 (${bannedHeroes.length} / ${maxBans})`
+                  : `順序：藍 → 紅 → 藍 → 紅 (${bannedHeroes.length} / ${maxBans})`)
+                : `雙方同時禁用 (${bannedHeroes.length} / ${maxBans})，若重複禁角可少於 10 隻`}
+            </p>
             <div className="mt-2 bg-slate-800/80 p-2 rounded-lg text-xs text-left border border-slate-700 flex justify-between items-center">
               <span><span className="text-yellow-400 font-bold">🎯 我方陣容：</span>{selectedComp?.comp_name}</span>
             </div>
