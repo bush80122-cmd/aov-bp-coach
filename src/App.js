@@ -1398,7 +1398,7 @@ export default function App() {
             <div className="bg-red-950/30 border border-red-500/40 rounded-xl p-2 mb-2 shrink-0">
               <div className="flex justify-between items-center mb-1.5">
                 <span className="text-[11px] font-bold text-red-300">
-                  🔥 即時推薦 3 Ban {finalEnemyComp ? '（已參考敵方傾向）' : ''}
+                  🔥 即時推薦 3 Ban {finalEnemyComp ? `（已參考敵方傾向）` : ''}
                 </span>
                 <span className="text-[10px] text-slate-400">點擊直接禁用</span>
               </div>
