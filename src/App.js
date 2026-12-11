@@ -129,7 +129,7 @@ const matchCompsFromPicks = (picks, tacticsDb) => {
   }).filter(comp => comp.matchScore > 0).sort((a, b) => b.matchScore - a.matchScore);
 };
 
-// 依據 Ban 角組合推測敵方可能想出的體系（核心沒被禁，但懼怕角有多隻被禁）
+// 依據 Ban 角組合推測敵方可能想出的體系
 const inferEnemyCompsFromBans = (bannedHeroes, tacticsDb) => {
   if (bannedHeroes.length < 2 || tacticsDb.length === 0) return [];
   return tacticsDb
@@ -165,29 +165,113 @@ const getAntiCompHeroSets = (enemyComp, tacticsDb) => {
   return { directCounterIds, counterCompCoreIds, counterCompSynergyIds };
 };
 
+// 單一英雄對我方評分函式
+const evaluateHeroForTeam = ({
+  hero,
+  targetRoleForParty,
+  usesCompSelection,
+  selectedComp,
+  ourPicks,
+  enemyPicks,
+  finalEnemyComp,
+  antiEnemyCompSets,
+  predictedOurComps
+}) => {
+  let score = 0;
+  let reasons = [];
+
+  if (hero.trap) score -= 2000;
+
+  if (usesCompSelection && selectedComp) {
+    if (selectedComp.core_hero_ids.includes(hero.id)) {
+      score += 1000;
+      reasons.push('核心必選');
+    } else if (selectedComp.synergy_hero_ids.includes(hero.id)) {
+      score += 500;
+      reasons.push('陣容連動');
+    }
+  }
+
+  if (targetRoleForParty) {
+    if (!hero.roles.includes(targetRoleForParty)) {
+      score -= 400;
+      reasons.push(`非常規${targetRoleForParty}`);
+    } else if (hero.is_meta) {
+      score += 300;
+      reasons.push('萬金油/強勢角');
+    }
+  } else {
+    const filledRoles = ourPicks.map(p => p.roles[0]);
+    const isRoleConflict = hero.roles.every(r => filledRoles.includes(r));
+    if (isRoleConflict && ourPicks.length > 0) {
+      score -= 1000;
+      reasons.push('路線重疊');
+    } else if (hero.is_meta) {
+      score += 300;
+      reasons.push('萬金油/強勢角');
+    }
+  }
+
+  enemyPicks.forEach(e => {
+    const isSameLane = targetRoleForParty ? e.roles.includes(targetRoleForParty) : false;
+    const countersEnemy = textContainsHero(hero.countersText, e.name) || textContainsHero(e.beCountedText, hero.name);
+    const counteredByEnemy = textContainsHero(hero.beCountedText, e.name) || textContainsHero(e.countersText, hero.name);
+
+    if (countersEnemy) {
+      score += isSameLane ? 240 : 140;
+      reasons.push(isSameLane ? `對位壓制:${e.name}` : `完剋:${e.name}`);
+    }
+    if (counteredByEnemy) {
+      score -= isSameLane ? 240 : 140;
+      reasons.push(isSameLane ? `對位被剋:${e.name}` : `被剋:${e.name}`);
+    }
+  });
+
+  if (finalEnemyComp) {
+    if (antiEnemyCompSets.directCounterIds.has(hero.id)) {
+      score += 180;
+      reasons.push('🛡️ 逆剋敵體系');
+    } else if (antiEnemyCompSets.counterCompCoreIds.has(hero.id)) {
+      score += 150;
+      reasons.push('🛡️ 反制陣容核心');
+    } else if (antiEnemyCompSets.counterCompSynergyIds.has(hero.id)) {
+      score += 90;
+      reasons.push('🛡️ 反制陣容連動');
+    }
+  }
+
+  if (!usesCompSelection && predictedOurComps.length > 0) {
+    const allyComp = predictedOurComps[0];
+    if (allyComp.core_hero_ids.includes(hero.id)) {
+      score += 140;
+      reasons.push('搭配隊友核心');
+    } else if (allyComp.synergy_hero_ids.includes(hero.id)) {
+      score += 90;
+      reasons.push('搭配隊友連動');
+    }
+  }
+
+  return { ...hero, score, reasons };
+};
+
 export default function App() {
   const [HERO_DB, setHERO_DB] = useState([]);
   const [TACTICS_DB, setTACTICS_DB] = useState([]);
   const [isLoading, setIsLoading] = useState(true);
   const [loadError, setLoadError] = useState("");
 
-  // 核心流程狀態
-  // init -> queue_select -> side_select -> role_select (單/雙/三排) -> initial_comp (三/五排/冠軍賽)
-  // -> ban -> adjust_comp (三/五排/冠軍賽) -> party_draft (單/雙/三排) / draft (五排/冠軍賽) -> analysis
   const [phase, setPhase] = useState('init');
-  const [gameMode, setGameMode] = useState('ranked'); // 'ranked' | 'tournament'
-  const [queueSize, setQueueSize] = useState('solo'); // 'solo' | 'duo' | 'trio' | 'five'
+  const [gameMode, setGameMode] = useState('ranked');
+  const [queueSize, setQueueSize] = useState('solo');
   const [isFirstPick, setIsFirstPick] = useState(true);
 
-  // 單排 / 雙排 / 三排 路線與隊友選角狀態
   const [myRole, setMyRole] = useState(null);
-  const [partnerRoles, setPartnerRoles] = useState([]); // 雙排 0~1 條、三排 0~2 條
-  const [recRoleTab, setRecRoleTab] = useState(null); // 推薦列目前檢視的路線
-  const [partyTarget, setPartyTarget] = useState('self'); // 'self' | 'ally' | 'enemy'
+  const [partnerRoles, setPartnerRoles] = useState([]);
+  const [recRoleTab, setRecRoleTab] = useState(null);
+  const [partyTarget, setPartyTarget] = useState('self');
   const [myHeroId, setMyHeroId] = useState(null);
-  const [partnerHeroMap, setPartnerHeroMap] = useState({}); // { [role]: heroId }
+  const [partnerHeroMap, setPartnerHeroMap] = useState({});
 
-  // 路線篩選（單選，重複點同一個取消）
   const [roleFilter, setRoleFilter] = useState(null);
 
   const [selectedComp, setSelectedComp] = useState(null);
@@ -270,7 +354,6 @@ export default function App() {
               countersText: obj.counters || "",
               beCountedText: obj['be counted'] || obj.be_counted || "",
               trap: trapRaw.toLowerCase() === 'true',
-              trapNote: trapRaw && trapRaw.toLowerCase() !== 'false' && trapRaw.toLowerCase() !== 'true' ? trapRaw : "",
               is_meta: isMeta,
               damage_type: obj.damage_type || "",
               has_true_damage: (obj.has_true_damage || "").trim().toLowerCase() === 'yes'
@@ -304,12 +387,10 @@ export default function App() {
             return {
               comp_id: obj.comp_id || `comp_${idx + 1}`,
               comp_name: compName,
-              core_heroes_text: coreText,
               core_hero_ids: coreHeroIds,
               synergy_hero_ids: synergyHeroIds,
               must_ban: mustBanIds,
               peak_phase: obj.peak_phase || "",
-              representative_teams: obj.representative_teams || "",
               precautions: obj.precautions || "",
               early_mid_late_guide: obj.early_mid_late_guide || "",
               advantage_comp: obj.strengths || obj.advantage_comp || "",
@@ -331,7 +412,6 @@ export default function App() {
     loadData();
   }, []);
 
-  // 敵方與我方體系即時預測（選角優先；未選角時退回用 Ban 角傾向推估敵方體系）
   const predictedEnemyCompsFromPicks = useMemo(() => matchCompsFromPicks(enemyPicks, TACTICS_DB), [enemyPicks, TACTICS_DB]);
   const predictedEnemyCompsFromBans = useMemo(() => inferEnemyCompsFromBans(bannedHeroes, TACTICS_DB), [bannedHeroes, TACTICS_DB]);
   const predictedEnemyComps = predictedEnemyCompsFromPicks.length > 0 ? predictedEnemyCompsFromPicks : predictedEnemyCompsFromBans;
@@ -344,15 +424,15 @@ export default function App() {
   const myHero = useMemo(() => ourPicks.find(p => p.id === myHeroId) || null, [ourPicks, myHeroId]);
   const partnerHeroIds = useMemo(() => Object.values(partnerHeroMap).filter(Boolean), [partnerHeroMap]);
 
-  // 針對敵方預測體系的逆 Counter 英雄集合
   const antiEnemyCompSets = useMemo(
     () => getAntiCompHeroSets(finalEnemyComp, TACTICS_DB),
     [finalEnemyComp, TACTICS_DB]
   );
 
-  // 三排專屬：依分配路線排序推薦陣容
   const trioRankedComps = useMemo(() => {
-    if (!isTrioMode || TACTICS_DB.length === 0) return TACTICS_DB.map(c => ({ ...c, fitScore: 0, coveredRoles: [], matchedRoleHeroes: [] }));
+    if (!isTrioMode || TACTICS_DB.length === 0) {
+      return TACTICS_DB.map(c => ({ ...c, fitScore: 0, coveredRoles: [], matchedRoleHeroes: [] }));
+    }
     return TACTICS_DB.map(comp => {
       const coveredRolesSet = new Set();
       const matchedRoleHeroes = [];
@@ -380,7 +460,6 @@ export default function App() {
         }
       });
 
-      // 覆蓋越多分配路線，額外加分
       fitScore += coveredRolesSet.size * 80;
       return {
         ...comp,
@@ -395,7 +474,6 @@ export default function App() {
   const isPhase2Ban = gameMode === 'tournament' && currentTurn >= 6;
   const enemyFilledRoles = useMemo(() => enemyPicks.map(p => p.roles[0]), [enemyPicks]);
 
-  // 全模式即時動態 Top 3 Ban 推薦（每點一隻 Ban 角都會即時重算）
   const recommendedBans = useMemo(() => {
     if (HERO_DB.length === 0) return [];
     const laneMetaHeroes = HERO_DB.filter(h => h.is_meta && assignedRoles.some(r => h.roles.includes(r)));
@@ -425,7 +503,6 @@ export default function App() {
           }
         }
 
-        // 若已預測到敵方可能體系，優先拆核心／斷連動
         if (finalEnemyComp) {
           if (finalEnemyComp.core_hero_ids.includes(h.id)) {
             score += 280;
@@ -436,7 +513,6 @@ export default function App() {
           }
         }
 
-        // 單排／雙排：優先禁用版本強勢角與會壓制我方分配路線強勢角的威脅角色
         if (isSoloMode || isDuoMode) {
           const counteredCount = laneMetaHeroes.filter(m => textContainsHero(h.countersText, m.name)).length;
           if (counteredCount >= 2) {
@@ -447,11 +523,9 @@ export default function App() {
             score += 180;
             reason = reason || '版本強勢必防';
           }
-        } else {
-          if (h.is_meta) {
-            score += 120;
-            reason = reason || '版本強勢角';
-          }
+        } else if (h.is_meta) {
+          score += 120;
+          reason = reason || '版本強勢角';
         }
 
         return { ...h, banScore: score, banReason: reason || '高威脅建議' };
@@ -475,91 +549,6 @@ export default function App() {
     myRole
   ]);
 
-  // 共用英雄即時評分（支援單/雙/三/五排及冠軍賽：體系 + 單角克制 + 逆剋敵方體系 + 隊友連動 + 強勢角）
-  const scoreHeroForOurTeam = (hero, targetRoleForParty = null) => {
-    let score = 0;
-    let reasons = [];
-
-    if (hero.trap) score -= 2000;
-
-    // 1. 體系核心／連動（三排／五排／冠軍賽）
-    if (usesCompSelection && selectedComp) {
-      if (selectedComp.core_hero_ids.includes(hero.id)) {
-        score += 1000;
-        reasons.push('核心必選');
-      } else if (selectedComp.synergy_hero_ids.includes(hero.id)) {
-        score += 500;
-        reasons.push('陣容連動');
-      }
-    }
-
-    // 2. 路線適配與重疊檢查
-    if (targetRoleForParty) {
-      if (!hero.roles.includes(targetRoleForParty)) {
-        score -= 400;
-        reasons.push(`非常規${targetRoleForParty}`);
-      } else if (hero.is_meta) {
-        score += 300;
-        reasons.push('萬金油/強勢角');
-      }
-    } else {
-      const filledRoles = ourPicks.map(p => p.roles[0]);
-      const isRoleConflict = hero.roles.every(r => filledRoles.includes(r));
-      if (isRoleConflict && ourPicks.length > 0) {
-        score -= 1000;
-        reasons.push('路線重疊');
-      } else if (hero.is_meta) {
-        score += 300;
-        reasons.push('萬金油/強勢角');
-      }
-    }
-
-    // 3. 單一英雄克制（對比敵方已亮牌）
-    enemyPicks.forEach(e => {
-      const isSameLane = targetRoleForParty ? e.roles.includes(targetRoleForParty) : false;
-      const countersEnemy = textContainsHero(hero.countersText, e.name) || textContainsHero(e.beCountedText, hero.name);
-      const counteredByEnemy = textContainsHero(hero.beCountedText, e.name) || textContainsHero(e.countersText, hero.name);
-
-      if (countersEnemy) {
-        score += isSameLane ? 240 : 140;
-        reasons.push(isSameLane ? `對位壓制:${e.name}` : `完剋:${e.name}`);
-      }
-      if (counteredByEnemy) {
-        score -= isSameLane ? 240 : 140;
-        reasons.push(isSameLane ? `對位被剋:${e.name}` : `被剋:${e.name}`);
-      }
-    });
-
-    // 4. 逆 Counter 敵方預測體系
-    if (finalEnemyComp) {
-      if (antiEnemyCompSets.directCounterIds.has(hero.id)) {
-        score += 180;
-        reasons.push('🛡️ 逆剋敵體系');
-      } else if (antiEnemyCompSets.counterCompCoreIds.has(hero.id)) {
-        score += 150;
-        reasons.push('🛡️ 反制陣容核心');
-      } else if (antiEnemyCompSets.counterCompSynergyIds.has(hero.id)) {
-        score += 90;
-        reasons.push('🛡️ 反制陣容連動');
-      }
-    }
-
-    // 5. 我方已選隊友的自然體系連動（特別適合單排／雙排）
-    if (!usesCompSelection && predictedOurComps.length > 0) {
-      const allyComp = predictedOurComps[0];
-      if (allyComp.core_hero_ids.includes(hero.id)) {
-        score += 140;
-        reasons.push('搭配隊友核心');
-      } else if (allyComp.synergy_hero_ids.includes(hero.id)) {
-        score += 90;
-        reasons.push('搭配隊友連動');
-      }
-    }
-
-    return { ...hero, score, reasons };
-  };
-
-  // 單／雙／三排：依目前選中的推薦路線分頁（recRoleTab）計算 Top 推薦清單
   const activeRecRole = recRoleTab && assignedRoles.includes(recRoleTab) ? recRoleTab : (assignedRoles[0] || myRole);
 
   const partyRecommendedHeroes = useMemo(() => {
@@ -573,9 +562,18 @@ export default function App() {
         !enemyPicks.some(e => e.id === h.id) &&
         !ourPicks.some(p => p.id === h.id && p.id !== currentSlotHeroId)
       )
-      .map(h => scoreHeroForOurTeam(h, activeRecRole))
+      .map(h => evaluateHeroForTeam({
+        hero: h,
+        targetRoleForParty: activeRecRole,
+        usesCompSelection,
+        selectedComp,
+        ourPicks,
+        enemyPicks,
+        finalEnemyComp,
+        antiEnemyCompSets,
+        predictedOurComps
+      }))
       .sort((a, b) => b.score - a.score);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [
     isPartyMode,
     activeRecRole,
@@ -593,7 +591,6 @@ export default function App() {
     predictedOurComps
   ]);
 
-  // 五排／冠軍賽：我方回合即時 Top 4 推薦清單
   const draftRecommendedHeroes = useMemo(() => {
     if (phase !== 'draft' || draftOrder[currentTurn] !== 0 || HERO_DB.length === 0) return [];
     return HERO_DB
@@ -602,10 +599,19 @@ export default function App() {
         !enemyPicks.some(e => e.id === h.id) &&
         !bannedHeroes.some(b => b.id === h.id)
       )
-      .map(h => scoreHeroForOurTeam(h, null))
+      .map(h => evaluateHeroForTeam({
+        hero: h,
+        targetRoleForParty: null,
+        usesCompSelection,
+        selectedComp,
+        ourPicks,
+        enemyPicks,
+        finalEnemyComp,
+        antiEnemyCompSets,
+        predictedOurComps
+      }))
       .sort((a, b) => b.score - a.score)
       .slice(0, 4);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [
     phase,
     draftOrder,
@@ -621,9 +627,143 @@ export default function App() {
     predictedOurComps
   ]);
 
-  // Ban 完進入選角或觸發轉陣檢驗
+  const partyDraftList = useMemo(() => {
+    if (phase !== 'party_draft' || HERO_DB.length === 0) return [];
+    return HERO_DB
+      .filter(h =>
+        !bannedHeroes.some(b => b.id === h.id) &&
+        !enemyPicks.some(e => e.id === h.id) &&
+        !ourPicks.some(p => p.id === h.id)
+      )
+      .filter(h => !roleFilter || h.roles.includes(roleFilter))
+      .map(h => {
+        if (partyTarget === 'self') {
+          return evaluateHeroForTeam({
+            hero: h,
+            targetRoleForParty: myRole,
+            usesCompSelection,
+            selectedComp,
+            ourPicks,
+            enemyPicks,
+            finalEnemyComp,
+            antiEnemyCompSets,
+            predictedOurComps
+          });
+        }
+        if (partyTarget === 'ally') {
+          const scored = evaluateHeroForTeam({
+            hero: h,
+            targetRoleForParty: null,
+            usesCompSelection,
+            selectedComp,
+            ourPicks,
+            enemyPicks,
+            finalEnemyComp,
+            antiEnemyCompSets,
+            predictedOurComps
+          });
+          const fitsUnfilledPartner = partnerRoles.some(r => !partnerHeroMap[r] && h.roles.includes(r));
+          if (fitsUnfilledPartner) {
+            scored.score += 180;
+            scored.reasons = ['組隊路線', ...scored.reasons];
+          }
+          return scored;
+        }
+        let score = 0;
+        let reasons = [];
+        const enemyFilled = enemyPicks.map(p => p.roles[0]);
+        if (h.is_meta) score += 100;
+        if (h.roles.every(r => enemyFilled.includes(r)) && enemyPicks.length > 0) {
+          score -= 500;
+          reasons.push('路線重疊');
+        }
+        if (myHero) {
+          if (textContainsHero(myHero.countersText, h.name) || textContainsHero(h.beCountedText, myHero.name)) {
+            reasons.push('我方完剋');
+          }
+          if (textContainsHero(myHero.beCountedText, h.name) || textContainsHero(h.countersText, myHero.name)) {
+            reasons.push('威脅我方');
+          }
+        }
+        return { ...h, score, reasons };
+      })
+      .sort((a, b) => b.score - a.score);
+  }, [
+    phase,
+    HERO_DB,
+    bannedHeroes,
+    enemyPicks,
+    ourPicks,
+    roleFilter,
+    partyTarget,
+    myRole,
+    usesCompSelection,
+    selectedComp,
+    finalEnemyComp,
+    antiEnemyCompSets,
+    predictedOurComps,
+    partnerRoles,
+    partnerHeroMap,
+    myHero
+  ]);
+
+  const draftList = useMemo(() => {
+    if (phase !== 'draft' || HERO_DB.length === 0) return [];
+    return HERO_DB
+      .filter(h => !ourPicks.find(p => p.id === h.id) && !enemyPicks.find(e => e.id === h.id) && !bannedHeroes.find(b => b.id === h.id))
+      .filter(h => !roleFilter || h.roles.includes(roleFilter))
+      .map(h => {
+        if (draftOrder[currentTurn] === 0) {
+          return evaluateHeroForTeam({
+            hero: h,
+            targetRoleForParty: null,
+            usesCompSelection,
+            selectedComp,
+            ourPicks,
+            enemyPicks,
+            finalEnemyComp,
+            antiEnemyCompSets,
+            predictedOurComps
+          });
+        }
+        let score = 0;
+        let reasons = [];
+        const filledRoles = enemyPicks.map(p => p.roles[0]);
+        if (h.trap) score -= 2000;
+        if (h.roles.every(r => filledRoles.includes(r)) && enemyPicks.length > 0) {
+          score -= 1000;
+          reasons.push('路線重疊');
+        }
+        ourPicks.forEach(p => {
+          if (textContainsHero(h.countersText, p.name)) {
+            score += 120;
+            reasons.push(`完剋我方:${p.name}`);
+          }
+          if (textContainsHero(h.beCountedText, p.name)) {
+            score -= 120;
+            reasons.push(`被我方剋:${p.name}`);
+          }
+        });
+        return { ...h, score, reasons };
+      })
+      .sort((a, b) => b.score - a.score);
+  }, [
+    phase,
+    HERO_DB,
+    ourPicks,
+    enemyPicks,
+    bannedHeroes,
+    roleFilter,
+    draftOrder,
+    currentTurn,
+    usesCompSelection,
+    selectedComp,
+    finalEnemyComp,
+    antiEnemyCompSets,
+    predictedOurComps
+  ]);
+
   const handleBanComplete = () => {
-    // 單排／雙排：免轉陣檢驗，直接進入同頁選角
     if (isSoloMode || isDuoMode) {
       setRecRoleTab(myRole);
       if (isFirstPick) {
@@ -641,7 +781,6 @@ export default function App() {
     const banHintEnemyComp = predictedEnemyCompsFromBans[0] || null;
     const isCounteredByBanHint = Boolean(selectedComp && banHintEnemyComp && doesCompCounter(banHintEnemyComp, selectedComp));
 
-    // 三排額外檢查：是否分配路線中原本陣容可用英雄被禁光，或有多隻連動角被禁
     let trioCompCrippledReason = "";
     if (isTrioMode && selectedComp) {
       const bannedSynergies = bannedHeroes.filter(b => selectedComp.synergy_hero_ids.includes(b.id));
@@ -671,7 +810,6 @@ export default function App() {
       setAdjustReason(`第二階段 Ban 角結束！請參考最新 8 Ban 與雙方前 3 選狀態，決定最後 2 選是否轉陣！`);
       setPhase('adjust_comp');
     } else if (isTrioMode) {
-      // 三排無明顯差別，不強制跳轉陣，直接進入選角
       setRecRoleTab(myRole);
       if (isFirstPick) {
         setPartyTarget('self');
@@ -686,7 +824,6 @@ export default function App() {
     }
   };
 
-  // 五排／冠軍賽：輪流選角
   const handlePick = (hero) => {
     let newOurPicks = [...ourPicks];
     let newEnemyPicks = [...enemyPicks];
@@ -724,7 +861,6 @@ export default function App() {
     }
   };
 
-  // 單／雙／三排：鎖定指定路線槽位（自己或隊友）的英雄
   const selectPartyRoleHero = (hero, roleSlot) => {
     if (enemyPicks.some(e => e.id === hero.id) || bannedHeroes.some(b => b.id === hero.id)) return;
 
@@ -758,14 +894,12 @@ export default function App() {
     }
   };
 
-  // 單／雙／三排：點擊下方清單加入目前對象
   const handlePartyPick = (hero) => {
     if (partyTarget === 'self') {
       selectPartyRoleHero(hero, myRole);
     } else if (partyTarget === 'ally') {
       if (ourPicks.length < 5 && !ourPicks.some(p => p.id === hero.id)) {
         setOurPicks([...ourPicks, hero]);
-        // 若剛好符合某位還沒選角的組隊隊友路線，自動歸類到該路線標籤
         const matchingUnfilledPartnerRole = partnerRoles.find(
           r => !partnerHeroMap[r] && hero.roles.includes(r)
         );
@@ -813,7 +947,6 @@ export default function App() {
     else setRoleFilter(null);
   };
 
-  // 雙排／三排：切換隊友路線（雙排最多 1 條、三排最多 2 條）
   const togglePartnerRole = (role) => {
     if (role === myRole) return;
     const maxPartners = isDuoMode ? 1 : 2;
@@ -826,7 +959,6 @@ export default function App() {
     });
   };
 
-  // 共用：5 路單選 Filter 列（再點一次取消）
   const renderRoleFilterBar = () => (
     <div className="flex items-center gap-1.5 mb-2.5 shrink-0">
       {ROLE_FILTERS.map(role => {
@@ -848,7 +980,6 @@ export default function App() {
     </div>
   );
 
-  // 單／雙／三排：個人與組隊交戰分析
   const partyMatchupAnalysis = useMemo(() => {
     if (!isPartyMode || !myHero) return null;
     const laneEnemies = enemyPicks.filter(e => myRole && e.roles.includes(myRole));
@@ -895,7 +1026,6 @@ export default function App() {
     return { laneEnemies, weCounter, theyCounter, combatTips };
   }, [isPartyMode, myHero, enemyPicks, myRole, partnerHeroIds, ourPicks]);
 
-  // 整體陣容結構與體系對抗提醒
   const teamBalanceWarnings = useMemo(() => {
     const tips = [];
     if (activeOurComp && finalEnemyComp) {
@@ -918,7 +1048,6 @@ export default function App() {
     return tips;
   }, [activeOurComp, finalEnemyComp, ourPicks, enemyPicks]);
 
-  // 三排選角即時風險檢測（例如：我方必備核心被敵方搶走）
   const trioCoreStolen = useMemo(() => {
     if (!isTrioMode || !selectedComp) return null;
     return enemyPicks.find(e => selectedComp.core_hero_ids.includes(e.id)) || null;
@@ -1072,7 +1201,6 @@ export default function App() {
             </p>
           </div>
 
-          {/* 單排：一鍵選完直接進 Ban */}
           {isSoloMode && (
             <div className="grid grid-cols-1 gap-3">
               {ROLE_FILTERS.map(role => (
@@ -1096,10 +1224,8 @@ export default function App() {
             </div>
           )}
 
-          {/* 雙排／三排：同頁兩區塊（我的路線必選 + 隊友路線選填） */}
           {(isDuoMode || isTrioMode) && (
             <div className="space-y-5">
-              {/* 區塊一：我自己的路線（必選） */}
               <div className="bg-blue-950/30 border border-blue-500/30 rounded-2xl p-4">
                 <div className="flex justify-between items-center mb-3">
                   <h3 className="font-bold text-blue-300 text-sm">🎯 我的路線</h3>
@@ -1128,7 +1254,6 @@ export default function App() {
                 </div>
               </div>
 
-              {/* 區塊二：組隊隊友路線（選填） */}
               <div className="bg-slate-800/70 border border-slate-700 rounded-2xl p-4">
                 <div className="flex justify-between items-center mb-3">
                   <h3 className="font-bold text-yellow-300 text-sm">
@@ -1243,7 +1368,7 @@ export default function App() {
         </div>
       )}
 
-      {/* ================= 階段：智慧 Ban 角（含即時動態 Top 3 推薦） ================= */}
+      {/* ================= 階段：智慧 Ban 角 ================= */}
       {phase === 'ban' && (
         <div className="flex flex-col h-[calc(100vh-2rem)]">
           <div className="text-center mb-2.5 shrink-0">
@@ -1269,12 +1394,11 @@ export default function App() {
             </div>
           </div>
 
-          {/* 即時動態 Top 3 Ban 推薦列 */}
           {recommendedBans.length > 0 && (
             <div className="bg-red-950/30 border border-red-500/40 rounded-xl p-2 mb-2 shrink-0">
               <div className="flex justify-between items-center mb-1.5">
                 <span className="text-[11px] font-bold text-red-300">
-                  🔥 即時推薦 3 Ban {finalEnemyComp ? `（已參考敵方傾向）` : ''}
+                  🔥 即時推薦 3 Ban {finalEnemyComp ? '（已參考敵方傾向）' : ''}
                 </span>
                 <span className="text-[10px] text-slate-400">點擊直接禁用</span>
               </div>
@@ -1297,7 +1421,6 @@ export default function App() {
             </div>
           )}
 
-          {/* 已禁用清單（點擊可取消） */}
           {bannedHeroes.length > 0 && (
             <div className="flex gap-1 mb-2 shrink-0 overflow-x-auto text-[10px] items-center bg-slate-950/60 p-1.5 rounded-lg border border-red-900/30">
               <span className="text-red-400 font-bold shrink-0">已禁:</span>
@@ -1313,7 +1436,6 @@ export default function App() {
             </div>
           )}
 
-          {/* 5 路單選 Filter 列 */}
           {renderRoleFilterBar()}
 
           <div className="grid grid-cols-3 gap-2 overflow-y-auto pr-1 flex-1 pb-4">
@@ -1395,7 +1517,6 @@ export default function App() {
       {/* ================= 單排 / 雙排 / 三排：同頁即時選角與敵方點選 ================= */}
       {phase === 'party_draft' && (
         <div className="flex flex-col h-[calc(100vh-2rem)]">
-          {/* 頂部禁用列 */}
           {bannedHeroes.length > 0 && (
             <div className="flex gap-1.5 mb-1.5 shrink-0 overflow-x-auto text-[10px] items-center bg-slate-950/50 p-1.5 rounded-lg border border-red-900/30">
               <span className="text-red-500 font-bold ml-1 shrink-0">禁用:</span>
@@ -1405,7 +1526,6 @@ export default function App() {
             </div>
           )}
 
-          {/* 三排專屬：目前體系與即時轉陣提醒 */}
           {isTrioMode && selectedComp && (
             <div className="flex items-center justify-between gap-2 mb-1.5 bg-slate-800/60 px-2.5 py-1.5 rounded-lg border border-slate-700 text-xs shrink-0">
               <div className="truncate">
@@ -1427,12 +1547,11 @@ export default function App() {
                     : 'bg-slate-700 text-slate-200 hover:bg-slate-600'
                 }`}
               >
-                {trioCoreStolen ? `核心被搶・轉陣` : '換體系'}
+                {trioCoreStolen ? '核心被搶・轉陣' : '換體系'}
               </button>
             </div>
           )}
 
-          {/* 雙方已選陣容（隨時點擊移除） */}
           <div className="flex gap-2 mb-2 shrink-0 items-start">
             <div className="flex-1 bg-blue-950/30 border border-blue-500/20 rounded-lg p-2 min-h-[64px]">
               <h3 className="text-[11px] font-bold text-blue-400 mb-1 border-b border-blue-500/20 pb-1 flex justify-between">
@@ -1490,7 +1609,6 @@ export default function App() {
             </div>
           </div>
 
-          {/* 分配路線即時推薦條（雙排／三排有選多條路時可切換檢視各路推薦） */}
           <div className="bg-slate-800/80 border border-yellow-500/30 rounded-xl p-2 mb-2 shrink-0">
             <div className="flex justify-between items-center mb-1.5 gap-1">
               <span className="text-[11px] font-bold text-yellow-400 truncate">
@@ -1544,7 +1662,6 @@ export default function App() {
             </div>
           </div>
 
-          {/* 同頁切換目前要點選的陣營對象 */}
           <div className="grid grid-cols-3 gap-1.5 mb-2 shrink-0">
             <button
               onClick={() => switchPartyTarget('self')}
@@ -1578,99 +1695,56 @@ export default function App() {
             </button>
           </div>
 
-          {/* 5 路單選 Filter 列 */}
           {renderRoleFilterBar()}
 
-          {/* 英雄選擇清單 */}
           <div className="grid grid-cols-2 gap-2.5 overflow-y-auto pr-1 flex-1 pb-3">
-            {HERO_DB
-              .filter(h =>
-                !bannedHeroes.some(b => b.id === h.id) &&
-                !enemyPicks.some(e => e.id === h.id) &&
-                !ourPicks.some(p => p.id === h.id)
-              )
-              .filter(h => !roleFilter || h.roles.includes(roleFilter))
-              .map(h => {
-                if (partyTarget === 'self') {
-                  return scoreHeroForOurTeam(h, myRole);
-                }
-                if (partyTarget === 'ally') {
-                  const scored = scoreHeroForOurTeam(h, null);
-                  // 若屬於隊友分配路線且尚未填滿，額外提權
-                  const fitsUnfilledPartner = partnerRoles.some(r => !partnerHeroMap[r] && h.roles.includes(r));
-                  if (fitsUnfilledPartner) {
-                    scored.score += 180;
-                    scored.reasons = ['組隊路線', ...scored.reasons];
-                  }
-                  return scored;
-                }
-                // 點敵方英雄
-                let score = 0;
-                let reasons = [];
-                const enemyFilled = enemyPicks.map(p => p.roles[0]);
-                if (h.is_meta) score += 100;
-                if (h.roles.every(r => enemyFilled.includes(r)) && enemyPicks.length > 0) {
-                  score -= 500;
-                  reasons.push('路線重疊');
-                }
-                if (myHero) {
-                  if (textContainsHero(myHero.countersText, h.name) || textContainsHero(h.beCountedText, myHero.name)) {
-                    reasons.push('我方完剋');
-                  }
-                  if (textContainsHero(myHero.beCountedText, h.name) || textContainsHero(h.countersText, myHero.name)) {
-                    reasons.push('威脅我方');
-                  }
-                }
-                return { ...h, score, reasons };
-              })
-              .sort((a, b) => b.score - a.score)
-              .map(h => (
-                <button
-                  key={h.id}
-                  onClick={() => handlePartyPick(h)}
-                  className={`p-3 rounded-xl text-left shadow transition-all duration-150 active:scale-95 border flex flex-col justify-between ${
-                    partyTarget !== 'enemy' && h.score >= 500
-                      ? 'bg-blue-950/70 border-blue-500 text-blue-100'
-                      : partyTarget !== 'enemy' && h.score > 150
-                      ? 'bg-amber-950/60 border-amber-600/80 text-amber-100'
-                      : h.score < 0
-                      ? 'bg-slate-900/40 border-slate-800/40 text-slate-500 opacity-60'
-                      : 'bg-slate-800/80 border-slate-700/60'
-                  }`}
-                >
-                  <div className="flex justify-between items-center mb-1">
-                    <span className="font-bold text-base">{h.name}</span>
-                    <span className="text-[10px] opacity-60 bg-black/30 px-1.5 py-0.5 rounded">{h.roles.join('/')}</span>
-                  </div>
-                  <div className="flex flex-wrap gap-1 mb-1.5">
-                    {h.damage_type && (
-                      <span className={`text-[9px] px-1.5 py-0.5 rounded ${
-                        h.damage_type === '魔法' ? 'bg-indigo-950 text-indigo-300' :
-                        h.damage_type === '混傷' ? 'bg-teal-950 text-teal-300' :
-                        'bg-orange-950 text-orange-300'
-                      }`}>{h.damage_type}</span>
-                    )}
-                    {h.has_true_damage && (
-                      <span className="text-[9px] px-1.5 py-0.5 rounded bg-white/15 text-white font-bold">真傷</span>
-                    )}
-                  </div>
-                  <div className="min-h-[16px] flex flex-wrap gap-1 mt-auto">
-                    {h.reasons.length > 0 ? h.reasons.slice(0, 3).map((r, idx) => (
-                      <span key={idx} className={`text-[9px] font-medium px-1.5 py-0.5 rounded border ${
-                        r.includes('重疊') || r.includes('被剋') || r.includes('威脅') || r.includes('非常規')
-                          ? 'bg-red-900/30 text-red-400 border-red-900/50'
-                          : r.includes('逆剋') || r.includes('反制')
-                          ? 'bg-emerald-950/70 text-emerald-300 border-emerald-500/40'
-                          : r.includes('連動') || r.includes('核心') || r.includes('組隊')
-                          ? 'bg-blue-900/40 text-blue-300 border-blue-500/30'
-                          : r.includes('萬金油')
-                          ? 'bg-purple-900/50 text-purple-300 border-purple-500/40'
-                          : 'bg-black/40 text-yellow-400 border-yellow-500/20'
-                      }`}>{r}</span>
-                    )) : <span className="text-[9px] text-slate-500 italic">點擊加入{partyTarget === 'self' ? '自己' : partyTarget === 'ally' ? '隊友' : '敵方'}</span>}
-                  </div>
-                </button>
-              ))}
+            {partyDraftList.map(h => (
+              <button
+                key={h.id}
+                onClick={() => handlePartyPick(h)}
+                className={`p-3 rounded-xl text-left shadow transition-all duration-150 active:scale-95 border flex flex-col justify-between ${
+                  partyTarget !== 'enemy' && h.score >= 500
+                    ? 'bg-blue-950/70 border-blue-500 text-blue-100'
+                    : partyTarget !== 'enemy' && h.score > 150
+                    ? 'bg-amber-950/60 border-amber-600/80 text-amber-100'
+                    : h.score < 0
+                    ? 'bg-slate-900/40 border-slate-800/40 text-slate-500 opacity-60'
+                    : 'bg-slate-800/80 border-slate-700/60'
+                }`}
+              >
+                <div className="flex justify-between items-center mb-1">
+                  <span className="font-bold text-base">{h.name}</span>
+                  <span className="text-[10px] opacity-60 bg-black/30 px-1.5 py-0.5 rounded">{h.roles.join('/')}</span>
+                </div>
+                <div className="flex flex-wrap gap-1 mb-1.5">
+                  {h.damage_type && (
+                    <span className={`text-[9px] px-1.5 py-0.5 rounded ${
+                      h.damage_type === '魔法' ? 'bg-indigo-950 text-indigo-300' :
+                      h.damage_type === '混傷' ? 'bg-teal-950 text-teal-300' :
+                      'bg-orange-950 text-orange-300'
+                    }`}>{h.damage_type}</span>
+                  )}
+                  {h.has_true_damage && (
+                    <span className="text-[9px] px-1.5 py-0.5 rounded bg-white/15 text-white font-bold">真傷</span>
+                  )}
+                </div>
+                <div className="min-h-[16px] flex flex-wrap gap-1 mt-auto">
+                  {h.reasons.length > 0 ? h.reasons.slice(0, 3).map((r, idx) => (
+                    <span key={idx} className={`text-[9px] font-medium px-1.5 py-0.5 rounded border ${
+                      r.includes('重疊') || r.includes('被剋') || r.includes('威脅') || r.includes('非常規')
+                        ? 'bg-red-900/30 text-red-400 border-red-900/50'
+                        : r.includes('逆剋') || r.includes('反制')
+                        ? 'bg-emerald-950/70 text-emerald-300 border-emerald-500/40'
+                        : r.includes('連動') || r.includes('核心') || r.includes('組隊')
+                        ? 'bg-blue-900/40 text-blue-300 border-blue-500/30'
+                        : r.includes('萬金油')
+                        ? 'bg-purple-900/50 text-purple-300 border-purple-500/40'
+                        : 'bg-black/40 text-yellow-400 border-yellow-500/20'
+                    }`}>{r}</span>
+                  )) : <span className="text-[9px] text-slate-500 italic">點擊加入{partyTarget === 'self' ? '自己' : partyTarget === 'ally' ? '隊友' : '敵方'}</span>}
+                </div>
+              </button>
+            ))}
           </div>
 
           <button
@@ -1839,7 +1913,6 @@ export default function App() {
             </div>
           </div>
 
-          {/* 我方回合即時 Top 4 推薦條（含逆剋敵方體系） */}
           {draftOrder[currentTurn] === 0 && draftRecommendedHeroes.length > 0 && (
             <div className="bg-slate-800/80 border border-yellow-500/30 rounded-xl p-2 mb-2 shrink-0">
               <div className="flex justify-between items-center mb-1">
@@ -1863,77 +1936,47 @@ export default function App() {
             </div>
           )}
 
-          {/* 5 路單選 Filter 列（我方與敵方選角皆可使用） */}
           {renderRoleFilterBar()}
 
           <div className="grid grid-cols-2 gap-3 overflow-y-auto pr-1 flex-1 pb-4">
-            {HERO_DB
-              .filter(h => !ourPicks.find(p => p.id === h.id) && !enemyPicks.find(e => e.id === h.id) && !bannedHeroes.find(b => b.id === h.id))
-              .filter(h => !roleFilter || h.roles.includes(roleFilter))
-              .map(h => {
-                if (draftOrder[currentTurn] === 0) {
-                  return scoreHeroForOurTeam(h, null);
-                }
-                // 敵方回合
-                let score = 0;
-                let reasons = [];
-                const filledRoles = enemyPicks.map(p => p.roles[0]);
-                if (h.trap) score -= 2000;
-                if (h.roles.every(r => filledRoles.includes(r)) && enemyPicks.length > 0) {
-                  score -= 1000;
-                  reasons.push('路線重疊');
-                }
-                ourPicks.forEach(p => {
-                  if (textContainsHero(h.countersText, p.name)) {
-                    score += 120;
-                    reasons.push(`完剋我方:${p.name}`);
-                  }
-                  if (textContainsHero(h.beCountedText, p.name)) {
-                    score -= 120;
-                    reasons.push(`被我方剋:${p.name}`);
-                  }
-                });
-                return { ...h, score, reasons };
-              })
-              .sort((a, b) => b.score - a.score)
-              .map(h => (
-                <button key={h.id} onClick={() => handlePick(h)} className={`p-3 rounded-xl text-left shadow transition-all duration-150 active:scale-95 border flex flex-col justify-between ${
-                  h.score >= 500 ? 'bg-blue-950/70 border-blue-500 text-blue-200' :
-                  h.score > 100 ? 'bg-amber-950/60 border-amber-600/80 text-amber-100' :
-                  h.score < 0 ? 'bg-slate-900/40 border-slate-800/40 text-slate-600 opacity-50 grayscale' :
-                  'bg-slate-800/80 border-slate-700/60'
-                }`}>
-                  <div className="flex justify-between items-center mb-1.5">
-                    <span className="font-bold text-base">{h.name}</span>
-                    <span className="text-[10px] opacity-60 bg-black/30 px-1.5 py-0.5 rounded">{h.roles.join('/')}</span>
-                  </div>
+            {draftList.map(h => (
+              <button key={h.id} onClick={() => handlePick(h)} className={`p-3 rounded-xl text-left shadow transition-all duration-150 active:scale-95 border flex flex-col justify-between ${
+                h.score >= 500 ? 'bg-blue-950/70 border-blue-500 text-blue-200' :
+                h.score > 100 ? 'bg-amber-950/60 border-amber-600/80 text-amber-100' :
+                h.score < 0 ? 'bg-slate-900/40 border-slate-800/40 text-slate-600 opacity-50 grayscale' :
+                'bg-slate-800/80 border-slate-700/60'
+              }`}>
+                <div className="flex justify-between items-center mb-1.5">
+                  <span className="font-bold text-base">{h.name}</span>
+                  <span className="text-[10px] opacity-60 bg-black/30 px-1.5 py-0.5 rounded">{h.roles.join('/')}</span>
+                </div>
 
-                  <div className="flex flex-wrap gap-1 mb-2">
-                    {h.damage_type && (
-                      <span className={`text-[9px] px-1.5 py-0.5 rounded ${
-                        h.damage_type === '魔法' ? 'bg-indigo-950 text-indigo-300' :
-                        h.damage_type === '混傷' ? 'bg-teal-950 text-teal-300' :
-                        'bg-orange-950 text-orange-300'
-                      }`}>{h.damage_type}</span>
-                    )}
-                    {h.has_true_damage && (
-                      <span className="text-[9px] px-1.5 py-0.5 rounded bg-white/15 text-white font-bold">真傷</span>
-                    )}
-                  </div>
+                <div className="flex flex-wrap gap-1 mb-2">
+                  {h.damage_type && (
+                    <span className={`text-[9px] px-1.5 py-0.5 rounded ${
+                      h.damage_type === '魔法' ? 'bg-indigo-950 text-indigo-300' :
+                      h.damage_type === '混傷' ? 'bg-teal-950 text-teal-300' :
+                      'bg-orange-950 text-orange-300'
+                    }`}>{h.damage_type}</span>
+                  )}
+                  {h.has_true_damage && (
+                    <span className="text-[9px] px-1.5 py-0.5 rounded bg-white/15 text-white font-bold">真傷</span>
+                  )}
+                </div>
 
-                  <div className="min-h-[18px] flex flex-wrap gap-1 mt-auto">
-                    {h.reasons.length > 0 ? h.reasons.slice(0, 3).map((r, idx) => (
-                      <span key={idx} className={`text-[9px] font-medium px-1.5 py-0.5 rounded border ${
-                        r.includes('路線重疊') || r.includes('被剋') ? 'bg-red-900/30 text-red-400 border-red-900/50' :
-                        r.includes('逆剋') || r.includes('反制') ? 'bg-emerald-950/70 text-emerald-300 border-emerald-500/40' :
-                        r.includes('連動') || r.includes('核心') ? 'bg-blue-900/40 text-blue-300 border-blue-500/30' :
-                        r.includes('萬金油') ? 'bg-purple-900/50 text-purple-300 border-purple-500/40' :
-                        'bg-black/40 text-yellow-400 border-yellow-500/20'
-                      }`}>{r}</span>
-                    )) : <span className="text-[9px] text-slate-500 italic">無特定戰術理由</span>}
-                  </div>
-                </button>
-              ))}
+                <div className="min-h-[18px] flex flex-wrap gap-1 mt-auto">
+                  {h.reasons.length > 0 ? h.reasons.slice(0, 3).map((r, idx) => (
+                    <span key={idx} className={`text-[9px] font-medium px-1.5 py-0.5 rounded border ${
+                      r.includes('路線重疊') || r.includes('被剋') ? 'bg-red-900/30 text-red-400 border-red-900/50' :
+                      r.includes('逆剋') || r.includes('反制') ? 'bg-emerald-950/70 text-emerald-300 border-emerald-500/40' :
+                      r.includes('連動') || r.includes('核心') ? 'bg-blue-900/40 text-blue-300 border-blue-500/30' :
+                      r.includes('萬金油') ? 'bg-purple-900/50 text-purple-300 border-purple-500/40' :
+                      'bg-black/40 text-yellow-400 border-yellow-500/20'
+                    }`}>{r}</span>
+                  )) : <span className="text-[9px] text-slate-500 italic">無特定戰術理由</span>}
+                </div>
+              </button>
+            ))}
           </div>
         </div>
       )}
@@ -1957,7 +2000,6 @@ export default function App() {
 
           <h2 className="text-2xl font-bold text-green-400 mb-5 tracking-wide shrink-0">⚔️ BP 推演完成 ⚔️</h2>
 
-          {/* 雙方陣容總覽 */}
           <div className="flex flex-col gap-4 mb-6 text-left shrink-0">
             <div className="bg-blue-950/30 border border-blue-500/20 p-4 rounded-xl shadow-inner">
               <h3 className="font-bold text-blue-400 border-b border-blue-500/20 pb-2 mb-3 text-base flex items-center justify-between gap-2">
@@ -2009,7 +2051,6 @@ export default function App() {
             </div>
           </div>
 
-          {/* 單／雙／三排專屬：個人與小隊交戰指南 */}
           {isPartyMode && myHero && partyMatchupAnalysis && (
             <div className="bg-blue-950/30 border border-blue-400/40 p-4 rounded-xl text-left mb-6 shadow-lg">
               <h3 className="text-base font-bold text-blue-300 mb-3 flex items-center justify-between">
@@ -2050,7 +2091,6 @@ export default function App() {
             </div>
           )}
 
-          {/* 整體陣容戰略分析面板 */}
           <div className="bg-slate-800/60 border border-yellow-500/30 p-4 rounded-xl text-left mb-8 shadow-lg">
             <h3 className="text-lg font-bold text-yellow-400 mb-4 flex items-center gap-2">
               <BookOpen size={20} /> 整體陣容與對抗戰略
@@ -2063,7 +2103,6 @@ export default function App() {
               </div>
             )}
 
-            {/* Part 1: 雙方體系優劣勢與擊破點 */}
             <div className="mb-5">
               <h4 className="text-sm font-bold text-slate-300 border-b border-slate-600 pb-1 mb-3">1. 雙方體系優劣勢與擊破點</h4>
               <div className="flex flex-col gap-3">
@@ -2087,7 +2126,6 @@ export default function App() {
               </div>
             </div>
 
-            {/* Part 2: 注意事項與前中後期營運指南 */}
             {activeOurComp && (activeOurComp.precautions || activeOurComp.early_mid_late_guide) && (
               <div>
                 <h4 className="text-sm font-bold text-slate-300 border-b border-slate-600 pb-1 mb-3">2. 實戰注意事項與營運節奏</h4>
